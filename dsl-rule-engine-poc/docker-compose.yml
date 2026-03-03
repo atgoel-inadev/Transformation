@@ -1,0 +1,107 @@
+# DSL Transformation Rule Builder — Docker Compose
+#
+# Services:
+#   ollama   — Local Phi-3 LLM (pulls model on first run, cached in volume)
+#   backend  — Node.js / Express DSL engine + /api routes
+#   frontend — React SPA served by nginx; /api/* proxied to backend
+#
+# Usage:
+#   docker compose up --build        # first run (builds images + pulls phi3)
+#   docker compose up                # subsequent runs (cached)
+#   docker compose down              # stop and remove containers
+#   docker compose down -v           # also remove the ollama model volume
+
+services:
+
+  # ── Ollama (Phi-3) ───────────────────────────────────────────────────────────
+  ollama:
+    build:
+      context: ./ollama
+      dockerfile: Dockerfile
+      args:
+        OLLAMA_MODEL: ${OLLAMA_MODEL:-phi3}
+    container_name: dsl-ollama
+    environment:
+      OLLAMA_HOST: "0.0.0.0"
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-phi3}
+    volumes:
+      # Persist downloaded models between container restarts
+      - ollama-data:/root/.ollama
+    ports:
+      - "11434:11434"   # Expose for direct curl/testing; not required by other services
+    networks:
+      - dsl-net
+    restart: unless-stopped
+    healthcheck:
+      # Healthy once the model list API responds (server is ready + model pulled)
+      test: ["CMD-SHELL", "ollama list > /dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20          # phi3 pull can take several minutes on first run
+      start_period: 30s
+
+    # ── GPU support (NVIDIA) ────────────────────────────────────────────────
+    # Uncomment to enable GPU passthrough for faster inference.
+    # Requires: nvidia-container-toolkit installed on the host.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+  # ── Backend (Node.js / Express) ──────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: dsl-backend
+    environment:
+      NODE_ENV: production
+      OLLAMA_URL: "http://ollama:11434"
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-phi3}
+      OLLAMA_TIMEOUT_MS: "30000"
+      USE_OLLAMA: "true"
+    ports:
+      - "3001:3001"     # Expose for direct API testing (optional)
+    depends_on:
+      ollama:
+        condition: service_healthy   # Wait until phi3 is pulled and ready
+    networks:
+      - dsl-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3001/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ── Frontend (React → nginx) ──────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        # nginx proxies /api/* → backend:3001, so relative URL works
+        VITE_API_BASE_URL: /api
+    container_name: dsl-frontend
+    ports:
+      - "80:80"         # App available at http://localhost
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - dsl-net
+    restart: unless-stopped
+
+# ── Volumes ───────────────────────────────────────────────────────────────────
+volumes:
+  ollama-data:
+    name: dsl-ollama-models   # Named volume survives `docker compose down`
+
+# ── Networks ──────────────────────────────────────────────────────────────────
+networks:
+  dsl-net:
+    driver: bridge
